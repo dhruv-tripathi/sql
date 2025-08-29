@@ -1,0 +1,209 @@
+import os
+import re
+import streamlit as st
+import pandas as pd
+import duckdb
+from langchain.chains import RetrievalQA
+from langchain.prompts import PromptTemplate
+from langchain.embeddings import HuggingFaceEmbeddings
+from langchain.vectorstores import Chroma
+from langchain.docstore.document import Document
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain_community.document_loaders import PyPDFLoader
+
+
+# ---- Setup API Key ----
+# The API key will be provided at runtime. No need to set it here.
+os.environ["GOOGLE_API_KEY"] = "AIzaSyCkS4fY5IOAeTzPyY1SvOSxmqKgfqdeVsw"
+
+# ---- Initialize Gemini LLM ----
+llm = ChatGoogleGenerativeAI(
+    model="gemini-1.5-flash",
+    temperature=0.0,
+    streaming=False
+)
+
+st.title("Wingman - Natural Language to SQL 🚀")
+
+# ---- Cache & Load CSV Data ----
+@st.cache_data
+def load_data(csv_path="sirrus.csv"):
+    """
+    Loads the main data from sirrus.csv.
+    """
+    try:
+        return pd.read_csv(csv_path)
+    except FileNotFoundError:
+        st.error(f"Error: The file '{csv_path}' was not found.")
+        return None
+
+# ---- Cache & Load Schema CSV ----
+@st.cache_data
+def load_schema_data(schema_path="schema.csv"):
+    """
+    Loads the schema from a dedicated schema CSV.
+    """
+    try:
+        return pd.read_csv(schema_path)
+    except FileNotFoundError:
+        st.error(f"Error: The schema file '{schema_path}' was not found.")
+        return None
+
+# ---- Cache & Load Schema Index ----
+@st.cache_resource
+def load_schema_index(schema_df):
+    """
+    Takes a schema DataFrame and creates a vector store from it.
+    This ensures the LLM uses the exact column names and data types from the schema.
+    """
+    if schema_df is None or schema_df.empty:
+        return None
+    
+    try:
+        # Get the first two column names from the schema DataFrame dynamically
+        col_name_header = schema_df.columns[0]
+        data_type_header = schema_df.columns[1]
+
+        # Format the schema data into a clean, single document string
+        schema_content = "Database Schema:\nTable Name: sirrus\nColumns and Data Types:\n"
+        for index, row in schema_df.iterrows():
+            col_name = row[col_name_header]
+            data_type = row[data_type_header]
+            schema_content += f"- {col_name} ({data_type})\n"
+
+        # Create a single document for the vector store
+        doc = Document(page_content=schema_content)
+        chunks = [doc]
+
+        embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L12-v2")
+        vectordb = Chroma.from_documents(chunks, embedding=embeddings, persist_directory=".chroma_index_sql")
+        return vectordb
+    except Exception as e:
+        # Provide a more specific error message if columns are missing
+        st.error(f"Error processing schema: {e}. Please ensure your 'schema.csv' has at least two columns with column names and data types.")
+        return None
+
+# ---- Function to Clean LLM Output ----
+def clean_sql_query(raw_query):
+    """
+    Extracts the pure SQL query from a markdown code block.
+    """
+    match = re.search(r"```(?:sql)?\s*(.*?)\s*```", raw_query, re.DOTALL)
+    if match:
+        return match.group(1).strip()
+    return raw_query.strip()
+
+# Load data and schema
+df = load_data()
+schema_df = load_schema_data()
+vectordb = load_schema_index(schema_df)
+
+# ---- Prompt Template (Updated for Strictness) ----
+sql_prompt = PromptTemplate(
+    input_variables=["context", "question"],
+    template="""
+You are an expert data engineer specializing in DuckDB.
+Your task is to convert the user's question into a syntactically correct SQL query for DuckDB.
+
+Use the database schema provided in the context to construct the query.
+The table you need to query is named 'sirrus'.
+
+Context (Database Schema):
+{context}
+
+User Question:
+{question}
+
+Instructions:
+- Return ONLY the SQL query.
+- Do not add explanations or comments.
+- **You MUST ONLY use column names that are explicitly provided in the Context.**
+- The query must be syntactically correct for DuckDB.
+- For date calculations, use DuckDB functions like `CURRENT_DATE` and `INTERVAL`. You MUST enclose the interval value and unit in single quotes, e.g., `INTERVAL '5 days'`.
+- **CRITICAL**: If a column from the schema has a `VARCHAR` data type but represents a date, you **MUST** explicitly cast it to a `DATE` type before any comparison. For example, to filter data from the last 5 days, you must use: `WHERE CAST("pms_leads_created_at" AS DATE) >= CURRENT_DATE - INTERVAL '5 days'`.
+- If a column name from the context contains special characters (like dots or spaces), you MUST enclose it in double quotes (e.g., `"site_visit.date"`).
+
+SQL Query:
+"""
+)
+
+# ---- Build Retrieval QA Chain ----
+# Only build the chain if the vector database was successfully created
+if vectordb:
+    qa_chain = RetrievalQA.from_chain_type(
+        llm=llm,
+        retriever=vectordb.as_retriever(search_type="similarity", search_kwargs={"k": 5}),
+        chain_type_kwargs={"prompt": sql_prompt},
+        return_source_documents=False
+    )
+else:
+    qa_chain = None
+
+# ---- Streamlit Chat ----
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+
+for msg in st.session_state.messages:
+    with st.chat_message(msg["role"]):
+        st.markdown(msg["content"])
+
+prompt = st.chat_input("Ask about your data...")
+
+if prompt and df is not None and qa_chain is not None:
+    st.session_state.messages.append({"role": "user", "content": prompt})
+    st.chat_message("user").markdown(prompt)
+
+    with st.spinner("Generating and executing query..."):
+        # 1. Generate the raw response
+        raw_output = qa_chain.run(prompt)
+        
+        # 2. Clean the SQL from the response
+        sql_query = clean_sql_query(raw_output)
+
+        # Store and display the cleaned query
+        st.session_state.messages.append({"role": "assistant", "content": f"```sql\n{sql_query}\n```"})
+        st.code(sql_query, language="sql")
+
+        # 3. Execute the cleaned query with explicit type casting for DuckDB
+        try:
+            conn = duckdb.connect(database=':memory:', read_only=False)
+            
+            # Use the schema to create a temporary table with explicit data types
+            create_table_sql = "CREATE OR REPLACE TABLE sirrus ("
+            col_list = []
+            
+            # Get the column names from the schema and the CSV
+            schema_cols = set(schema_df.iloc[:, 0])
+            data_cols = set(df.columns)
+            
+            # Find the intersection of columns that exist in both files
+            common_cols = sorted(list(schema_cols.intersection(data_cols)))
+            
+            # Build the CREATE TABLE statement using only the common columns
+            for col_name in common_cols:
+                data_type = schema_df[schema_df.iloc[:, 0] == col_name].iloc[0, 1]
+                col_list.append(f'"{col_name}" {data_type}')
+            create_table_sql += ", ".join(col_list) + ");"
+            conn.execute(create_table_sql)
+            
+            # Filter the sirrus DataFrame to only include the common columns
+            filtered_df = df[common_cols]
+
+            # Load the filtered DataFrame into the new table
+            conn.register('filtered_sirrus', filtered_df)
+            conn.execute("INSERT INTO sirrus SELECT * FROM filtered_sirrus;")
+
+            result_df = conn.execute(sql_query).fetchdf()
+
+            st.markdown("---")
+            st.write("📊 **Query Results**")
+            st.dataframe(result_df)
+            
+        except Exception as e:
+            error_message = f"An error occurred while executing the query: {e}"
+            st.error(error_message)
+            st.session_state.messages.append({"role": "assistant", "content": error_message})
+
+elif prompt and (df is None or qa_chain is None):
+    st.warning("Cannot process request because the CSV file or schema failed to load.")
